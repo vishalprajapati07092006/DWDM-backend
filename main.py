@@ -101,8 +101,8 @@ def mine_top_rules(min_support=0.01, min_confidence=0.6, min_lift=1.2):
     tx = _build_transactions_from_db()
     df = pd.DataFrame(te.fit(tx).transform(tx), columns=te.columns_)
     # drop items that add noise or state the obvious
-    df = df[[c for c in df.columns if not c.startswith(("BloodType_", "Status_"))]]
-
+    df = df[[c for c in df.columns if not c.startswith(("BloodType_", "Status_", "Has_Chronic"))]]
+ 
     itemsets = fpgrowth(df, min_support=min_support, use_colnames=True, max_len=3)
     rules = association_rules(itemsets, metric="confidence", min_threshold=min_confidence)
     rules = rules[rules["lift"] >= min_lift].sort_values("lift", ascending=False)

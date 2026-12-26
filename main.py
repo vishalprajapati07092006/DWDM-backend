@@ -93,7 +93,7 @@ def _build_transactions_from_db():
     return transactions
 
 
- def mine_top_rules(min_support=0.01, min_confidence=0.6, min_lift=1.2):
+def mine_top_rules(min_support=0.01, min_confidence=0.6, min_lift=1.2):
     from mlxtend.frequent_patterns import fpgrowth, association_rules
     from mlxtend.preprocessing import TransactionEncoder
 

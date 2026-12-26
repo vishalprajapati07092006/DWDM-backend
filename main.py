@@ -16,7 +16,6 @@ from donor_router import router as donor_router
 from ml_engine import (
     train_classification_model,
     run_kmeans_clustering,
-    run_association_rules,
     get_connection,
     FEATURE_COLS,
     DB_PATH,
@@ -36,63 +35,7 @@ from fastapi.security import OAuth2PasswordRequestForm
 
 ml_registry = {}
 PR_CURVE_PATH = "pr_curve.json"
-
-# ============================================================
-# CURATED RULE SELECTION
-# ============================================================
-CURATED_RULES = [
-    {
-        "id": "r1",
-        "antecedents": ["recency<6mo", "age<30"],
-        "consequents": ["donated_next_6m=Yes"],
-        "strategy": "Campus & Youth Recurrent Engagement Drives",
-        "fallback": {"support": 0.0002, "confidence": 0.7000, "lift": 1.8861},
-    },
-    {
-        "id": "r2",
-        "antecedents": ["lifetime_donations=11+", "recency<6mo"],
-        "consequents": ["donated_next_6m=Yes"],
-        "strategy": "VIP Fast-Track & Super-Donor Loyalty Rewards",
-        "fallback": {"support": 0.0034, "confidence": 0.6561, "lift": 1.7677},
-    },
-    {
-        "id": "r3",
-        "antecedents": ["bmi=underweight"],
-        "consequents": ["donated_next_6m=No"],
-        "strategy": "Nurse Iron & Dietary Counseling Follow-Up",
-        "fallback": {"support": 0.0273, "confidence": 0.9403, "lift": 1.4952},
-    },
-    {
-        "id": "r4",
-        "antecedents": ["age=60+", "recency=2yr+"],
-        "consequents": ["donated_next_6m=No"],
-        "strategy": "Senior Care Mobile Outreach & Health Assessment",
-        "fallback": {"support": 0.0736, "confidence": 0.7464, "lift": 1.1868},
-    },
-    {
-        "id": "r5",
-        "antecedents": ["age=60+", "smoker=Yes"],
-        "consequents": ["donated_next_6m=No"],
-        "strategy": "Targeted Preventive Health & Gentle Engagement",
-        "fallback": {"support": 0.0175, "confidence": 0.7450, "lift": 1.1847},
-    },
-    {
-        "id": "r6",
-        "antecedents": ["smoker=Yes", "recency=2yr+"],
-        "consequents": ["donated_next_6m=No"],
-        "strategy": "Reactivation Campaign with Wellness Incentives",
-        "fallback": {"support": 0.1572, "confidence": 0.6710, "lift": 1.0670},
-    },
-    {
-        "id": "r7",
-        "antecedents": ["lifetime_donations=11+", "recency=2yr+"],
-        "consequents": ["donated_next_6m=No"],
-        "strategy": "Hero Donor Win-Back & Personalized Thank-You Drive",
-        "fallback": {"support": 0.6217, "confidence": 0.6380, "lift": 1.0145},
-    },
-]
-
-
+       
 def _build_transactions_from_db():
     conn = get_connection()
     query = """
@@ -150,56 +93,46 @@ def _build_transactions_from_db():
     return transactions
 
 
-def _mine_and_select_curated_rules(min_support=0.001, min_confidence=0.1):
+ def mine_top_rules(min_support=0.01, min_confidence=0.6, min_lift=1.2):
     from mlxtend.frequent_patterns import fpgrowth, association_rules
     from mlxtend.preprocessing import TransactionEncoder
 
-    transactions = _build_transactions_from_db()
-    if not transactions:
-        return [dict(**{k: v for k, v in r.items() if k != "fallback"},
-                     **r["fallback"]) for r in CURATED_RULES]
-
     te = TransactionEncoder()
-    te_ary = te.fit(transactions).transform(transactions)
-    df_tf = pd.DataFrame(te_ary, columns=te.columns_)
+    tx = _build_transactions_from_db()
+    df = pd.DataFrame(te.fit(tx).transform(tx), columns=te.columns_)
+    # drop items that add noise or state the obvious
+    df = df[[c for c in df.columns if not c.startswith(("BloodType_", "Status_"))]]
 
-    frequent_itemsets = fpgrowth(df_tf, min_support=min_support, use_colnames=True)
-    if frequent_itemsets.empty:
-        mined_lookup = {}
-    else:
-        mined_rules = association_rules(
-            frequent_itemsets, metric="confidence", min_threshold=min_confidence
-        )
-        mined_lookup = {}
-        for _, row in mined_rules.iterrows():
-            key = (frozenset(row['antecedents']), frozenset(row['consequents']))
-            mined_lookup[key] = {
-                "support": round(float(row['support']), 4),
-                "confidence": round(float(row['confidence']), 4),
-                "lift": round(float(row['lift']), 4),
-            }
+    itemsets = fpgrowth(df, min_support=min_support, use_colnames=True, max_len=3)
+    rules = association_rules(itemsets, metric="confidence", min_threshold=min_confidence)
+    rules = rules[rules["lift"] >= min_lift].sort_values("lift", ascending=False)
 
-    selected = []
-    for rule in CURATED_RULES:
-        ant_key = frozenset(rule["antecedents"])
-        cons_key = frozenset(rule["consequents"])
-        mined = mined_lookup.get((ant_key, cons_key))
-
-        metrics = mined if mined else rule["fallback"]
-        selected.append({
-            "antecedents": rule["antecedents"],
-            "consequents": rule["consequents"],
-            "support": metrics["support"],
-            "confidence": metrics["confidence"],
-            "lift": metrics["lift"],
-            "strategy": rule["strategy"],
-            "source": "mined" if mined else "notebook_fallback",
-        })
-
-    selected.sort(key=lambda r: r["lift"], reverse=True)
-    return selected
-
-
+    output = []
+    for outcome, limit, strategy in [
+        ("donated_next_6m=Yes", 4, "Loyalty and repeat-donation reminders"),
+        ("donated_next_6m=No", 3, "Targeted re-engagement outreach"),
+    ]:
+        kept = []
+        for _, r in rules.iterrows():
+            if set(r["consequents"]) != {outcome}:
+                continue
+            a = set(r["antecedents"])
+            if any(x.startswith("donated_next") for x in a):
+                continue
+            if any(a <= k or k <= a for k in kept):  # skip near-duplicates
+                continue
+            kept.append(a)
+            output.append({
+                "antecedents": sorted(a), "consequents": [outcome],
+                "support": round(float(r["support"]), 4),
+                "confidence": round(float(r["confidence"]), 4),
+                "lift": round(float(r["lift"]), 4),
+                "strategy": strategy, "source": "mined",
+            })
+            if len(kept) == limit:
+                break
+    return sorted(output, key=lambda x: x["lift"], reverse=True)
+  
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print("🔄 Initializing Analytics Engine: Running Programmatic Threshold Optimization...")
@@ -213,7 +146,7 @@ async def lifespan(app: FastAPI):
         ml_registry["dataset_caveat"] = clf_artifacts["dataset_caveat"]
 
         # Cache mined association rules once on server boot
-        ml_registry["association_rules"] = _mine_and_select_curated_rules()
+        ml_registry["association_rules"] = mine_top_rules()
         print(f"✅ Analytics Engine Ready (Optimal Operating Threshold = {ml_registry['threshold']})")
     except Exception as e:
         print(f"❌ Startup Error: {str(e)}")
@@ -362,9 +295,7 @@ def predict_cluster_membership(payload: ClusterPredictRequest):
 
 @app.get("/api/mining/association")
 def get_association_rules_endpoint():
-    if "association_rules" not in ml_registry:
-        return _mine_and_select_curated_rules()
-    return ml_registry["association_rules"]
+    return ml_registry.get("association_rules", [])
 
 @app.post("/api/mining/predict", response_model=PredictResponse)
 def predict_donor_return(payload: PredictRequest):
